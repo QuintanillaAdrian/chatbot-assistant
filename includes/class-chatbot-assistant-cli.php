@@ -109,6 +109,25 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
         }
 
         /**
+         * Rota las claves de WooCommerce del bot: crea una clave nueva, el servidor del bot la verifica y
+         * empieza a usarla, y recién ahí se borra la vieja. Si algo falla, la clave actual sigue igual.
+         * Es lo mismo que el botón "Rotar claves de WooCommerce" del panel.
+         *
+         * ## EXAMPLES
+         *     wp chatbot rotate-wc-keys
+         *
+         * @subcommand rotate-wc-keys
+         */
+        public function rotate_wc_keys( $args, $assoc_args ) {
+            $result = Chatbot_Assistant_Provision::rotate_wc_keys();
+            if ( $result['success'] ) {
+                WP_CLI::success( 'Claves de WooCommerce rotadas (' . $result['rotated_at'] . '). La anterior ya no existe.' );
+            } else {
+                WP_CLI::error( $result['error'] );
+            }
+        }
+
+        /**
          * Limpia la bitácora de auditoría.
          *
          * ## EXAMPLES

@@ -311,9 +311,10 @@ paso. Alcanza con un canal (WhatsApp o Telegram) para activar el bot.
 
 | Función | Cómo |
 |---|---|
-| **Links de compra** | `/entrar/{token}` inicia sesión como el cliente; `/carrito/{token}` carga todos los productos de la compra (desde la 1.0.7, un producto con cantidad 0 se saca del carrito: así un solo link deja el carrito como quedó cuando el cliente sacó algo en la charla, aunque lo haya sacado varios mensajes antes; si ese producto ya no estaba, no pasa nada. Con la 1.0.6 la línea también sale, pero WooCommerce muestra un aviso de "No se pudo agregar" de más: esa versión hay que actualizarla); `/ir/{token}` agrega o cambia un producto. Los arma el Backend; el plugin los valida (firma de 64 bits con el secreto de links, vencimiento futuro y de no más de una hora) y los ejecuta. |
+| **Links de compra** | `/entrar/{token}` inicia sesión como el cliente; `/carrito/{token}` carga todos los productos de la compra (desde la 1.0.7, un producto con cantidad 0 se saca del carrito: así un solo link deja el carrito como quedó cuando el cliente sacó algo en la charla, aunque lo haya sacado varios mensajes antes; si ese producto ya no estaba, no pasa nada. Con la 1.0.6 la línea también sale, pero WooCommerce muestra un aviso de "No se pudo agregar" de más: esa versión hay que actualizarla); `/ir/{token}` agrega o cambia un producto sobre la sesión que tenga el navegador, sin iniciar sesión (desde el 2026-10-25 el Backend ya no lo arma: los cambios y quitas que pide el cliente también salen como `/entrar/` con el carrito entero, así entran a su cuenta desde cualquier dispositivo; el plugin lo sigue aceptando para los links que ya se mandaron). Los arma el Backend; el plugin los valida (firma de 64 bits con el secreto de links, vencimiento futuro y de no más de una hora) y los ejecuta. |
 | **Aviso de pedido nuevo** | Al crearse un pedido (checkout clásico o de bloques, o pago completado) avisa al Backend, que borra el carrito pendiente de esa conversación. |
 | **Búsqueda por teléfono** | `GET /wp-json/chatbot/v1/customers/lookup-by-phone` y `/orders/lookup-by-phone`: el Backend identifica al cliente y sus pedidos (también los de invitado). Compatible con HPOS y con el almacenamiento clásico. |
+| **Cambios a compras de varios vendedores** | `POST /wp-json/chatbot/v1/orders/{id}/apply-change` (desde la 1.0.8): el Backend cancela o corrige el contacto de una compra de Dokan en PHP, sin que Dokan la vuelva a partir (ver 7.2). |
 | **Webhooks de estado** | `POST /wp-json/chatbot/v1/webhook/backend`: el Backend avisa activación, suspensión, credenciales inválidas, etc. |
 
 Las rutas que llama el Backend se autentican con `Authorization: Bearer <secreto de links>`; las del
@@ -368,12 +369,59 @@ configurar nada y sin actualizar el plugin:
 - recomienda otros productos del mismo vendedor, y el menú de "¿qué productos tienen?" ofrece ver
   lo de cada vendedor;
 - una compra a varios vendedores la ve como **un** pedido (Dokan la parte en un sub-pedido por vendedor;
-  el bot trabaja siempre con el pedido principal).
+  el bot trabaja siempre con el pedido principal);
+- esa compra, el bot **la cancela y le corrige el teléfono o la dirección por el plugin** (desde la 1.0.8, ruta
+  `/orders/{id}/apply-change`), no por la API de WooCommerce. Dokan vuelve a partir el pedido cada vez que se
+  modifica por esa API, y deja sub-pedidos con número nuevo, correos repetidos a los vendedores y restos en sus
+  tablas; hecho desde el plugin, como desde wp-admin, no pasa. La cancelación cancela cada sub-pedido y después el
+  principal, porque Dokan no pasa "en espera" → "cancelado" a los sub-pedidos, ni siquiera desde wp-admin: si
+  cancelas a mano una compra en espera, cancela también sus sub-pedidos. Los datos de contacto se corrigen en todas
+  las partes, porque cada vendedor despacha con los de la suya.
+- **cambiar los productos** de esa compra el bot no lo hace: le dice al cliente que se lo pida a la tienda. Con un
+  plugin anterior a la 1.0.8, tampoco cancela ni corrige el contacto. Las compras de un solo vendedor las cambia
+  el bot, como siempre.
 
 Lo único que necesita es que las rutas públicas de Dokan respondan desde fuera:
 `https://tu-dominio/wp-json/dokan/v1/stores` tiene que devolver la lista de vendedores. Si algún
 plugin de seguridad bloquea la REST API para visitantes, el bot sigue funcionando pero sin vendedores.
 Otros plugins de marketplace (WCFM, MultiVendorX) todavía no están soportados.
+
+### 7.3 Rotar la clave de WooCommerce (desde la 1.0.8)
+
+El bot entra a la tienda con una clave de la API de WooCommerce que creó el onboarding (paso 2; en
+WooCommerce → Ajustes → Avanzado → REST API aparece con la descripción "provisioning"). Si alguien más pudo
+verla (por ejemplo, después de un problema de seguridad en el sitio), se cambia con el botón **"Rotar claves
+de WooCommerce"** del panel (tarjeta de los pasos 1 y 2) o con `wp chatbot rotate-wc-keys`.
+
+El orden importa, porque el bot está usando la clave actual:
+
+1. El plugin crea una clave nueva.
+2. Se la manda al Backend, que la prueba contra la tienda y la guarda en lugar de la anterior.
+3. Recién cuando el Backend la aceptó, el plugin borra la clave anterior.
+
+Si el paso 2 falla, el plugin borra la clave nueva y **la anterior sigue funcionando**: el bot nunca se queda
+sin acceso. El panel muestra la fecha de la última rotación.
+
+**Si la clave deja de funcionar sola** (alguien la borró desde WooCommerce → REST API, o la revocó), el bot se
+quedaría sin catálogo. Desde la 1.0.8 se repara solo:
+
+1. La primera consulta que WooCommerce rechaza (401), el Backend marca la tienda como "WooCommerce sin
+   verificar" y le avisa al plugin, una sola vez.
+2. El plugin agenda la reparación con wp-cron, que corre con la próxima visita al sitio, sin esperar a que
+   alguien abra wp-admin.
+3. La reparación es el paso 2 del onboarding con el mismo orden que la rotación. Si WooCommerce rechazaba por
+   otro motivo (por ejemplo, el sitio dejó de verse como HTTPS, ver la sección 4), la clave nueva tampoco valida
+   y la anterior no se toca: el plugin reintenta con espera creciente, y cuando el sitio se arregla, se repara
+   solo.
+
+Nunca corren dos cambios de clave a la vez (un clic en "Rotar" mientras corre la reparación, por ejemplo): el
+segundo espera o devuelve "Ya hay un cambio de clave en curso".
+
+Si el sitio tiene `DISABLE_WP_CRON` y un cron real del servidor, la reparación corre cuando ese cron corre.
+
+De la clave, el plugin guarda solo el id de su fila en WooCommerce, para poder borrarla al rotar o al
+desinstalar. Hasta la 1.0.7 guardaba la consumer key completa; al actualizar, se cambia sola la primera vez
+que se abre wp-admin.
 
 ---
 
@@ -400,7 +448,7 @@ define( 'CHATBOT_DEBUG', true );
 ```
 
 Con eso aparece al pie del panel **Información Técnica (modo soporte)**: el estado del onboarding y
-la bitácora del plugin (últimos 10 eventos), con las credenciales (`api_key_hash`, `consumerKey`)
+la bitácora del plugin (últimos 10 eventos), con las credenciales (`api_key_hash`, `state_token`)
 como `***`. Si el registro no arranca, el aviso del panel muestra además el comando para correrlo a
 mano. Sacá la constante al terminar.
 

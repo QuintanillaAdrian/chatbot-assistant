@@ -37,6 +37,27 @@
 
 	document.addEventListener('DOMContentLoaded', function () {
 
+		// PASOS 1 & 2 — Rotar las claves de WooCommerce (1.0.8). El servidor del plugin crea la clave nueva, el
+		// Backend la verifica y recién ahí se borra la vieja (ver rotate_wc_keys en la clase de provisioning).
+		var rotateBtn = document.getElementById('chatbot-wc-rotate-btn');
+		if (rotateBtn) {
+			rotateBtn.addEventListener('click', function () {
+				if (!confirm('¿Rotar las claves de WooCommerce? El bot empieza a usar una clave nueva y la actual deja de funcionar.')) return;
+				var statusEl = document.getElementById('chatbot-wc-rotate-status');
+				rotateBtn.disabled = true;
+				statusEl.textContent = 'Cambiando la clave...';
+				rest('wc/rotate-keys', 'POST')
+					.then(function (d) {
+						// Los textos de error ya vienen escritos para el dueño (rotate_wc_keys): se muestran tal cual.
+						if (d.success) { statusEl.textContent = 'Listo: el bot ya usa la clave nueva.'; reloadSoon(); }
+						else { statusEl.textContent = d.error || 'No pudimos cambiar la clave. Tu clave actual sigue funcionando.'; rotateBtn.disabled = false; }
+					})
+					// Sin respuesta no se sabe si el servidor llegó a rotar: el bot igual queda con una clave que
+					// sirve (la vieja o la nueva), y al recargar el panel muestra la fecha de la última rotación.
+					.catch(function () { statusEl.textContent = 'Se cortó la conexión y no pudimos confirmar el cambio. Vuelve a cargar la página para ver la fecha de la última rotación.'; rotateBtn.disabled = false; });
+			});
+		}
+
 		// PASO 3 — WhatsApp con Meta (Embedded Signup). El botón está deshabilitado en la vista
 		// mientras el regreso de Meta no se complete en el Backend; se deja enganchado para entonces.
 		var waBtn = document.getElementById('chatbot-wa-connect-btn');

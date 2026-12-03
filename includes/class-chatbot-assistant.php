@@ -165,6 +165,10 @@ class Chatbot_Assistant {
 		// Onboarding automático (pasos 1 y 2), solo en wp-admin — ver maybe_run_pending_provision.
 		$this->loader->add_action( 'init', 'Chatbot_Assistant_Provision', 'maybe_run_pending_provision' );
 
+		// Reparación automática de la clave de WooCommerce (M12, 1.0.8): el evento de wp-cron que agenda el aviso
+		// `wc.credentials_invalid` del Backend. Ver Chatbot_Assistant_Provision::repair_wc_keys.
+		$this->loader->add_action( Chatbot_Assistant_Provision::REPAIR_WC_HOOK, 'Chatbot_Assistant_Provision', 'repair_wc_keys' );
+
 		// Desarma el link corto de checkout (`/ir/{token}`, ver
 		// services/sales.ts en chatbot-backend) y redirige al link largo
 		// real — prioridad 1, la más temprana de todas, porque tiene que

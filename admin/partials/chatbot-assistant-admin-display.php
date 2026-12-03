@@ -83,6 +83,22 @@
 						</td>
 					</tr>
 				</table>
+
+				<?php if ( ! empty( $store['wc_verified'] ) ) : ?>
+					<!-- Rotar las claves de WooCommerce (1.0.8): ver Chatbot_Assistant_Provision::rotate_wc_keys. -->
+					<div style="margin-top: 15px; padding-top: 15px; border-top: 1px solid #eee;">
+						<p style="margin-top: 0;">
+							El bot entra a tu tienda con una clave de WooCommerce propia. Si crees que alguien más pudo
+							verla (por ejemplo, después de un problema de seguridad en tu sitio), puedes cambiarla: el bot
+							empieza a usar la nueva y la anterior deja de funcionar. Si algo falla, la actual sigue igual.
+						</p>
+						<button type="button" class="button" id="chatbot-wc-rotate-btn">Rotar claves de WooCommerce</button>
+						<span id="chatbot-wc-rotate-status" style="margin-left: 10px;"></span>
+						<?php if ( ! empty( $store['wc_rotated_at'] ) ) : ?>
+							<p style="color: #555; margin-bottom: 0;">Última rotación: <?php echo esc_html( $store['wc_rotated_at'] ); ?></p>
+						<?php endif; ?>
+					</div>
+				<?php endif; ?>
 			</div>
 
 			<!-- PASO 3: Elige tus canales -->

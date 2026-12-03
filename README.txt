@@ -3,7 +3,7 @@ Contributors: quintanilla
 Tags: woocommerce, whatsapp, chatbot, telegram
 Requires at least: 6.9
 Requires PHP: 8.2
-Stable tag: 1.0.7
+Stable tag: 1.0.8
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -36,6 +36,20 @@ La guía completa (requisitos, HTTPS detrás de NGINX, WhatsApp, problemas comun
 4. Abrir wp-admin → Asistente Chatbot y seguir los pasos 3 a 5.
 
 == Changelog ==
+
+= 1.0.8 =
+* Botón "Rotar claves de WooCommerce" en el panel (y `wp chatbot rotate-wc-keys`): crea una clave nueva, el
+  Backend la verifica y empieza a usarla, y recién ahí se borra la anterior. Si algo falla, la clave actual
+  sigue funcionando.
+* El plugin ya no guarda la consumer key completa en sus opciones, solo el id de la fila de la clave. Las
+  tiendas que actualizan lo cambian solas al abrir wp-admin.
+* Reparación automática: si WooCommerce le rechaza la clave al bot (por ejemplo, porque alguien la borró), el
+  Backend avisa y el plugin crea una nueva con wp-cron, sin esperar a que se abra wp-admin.
+* Con Dokan, el bot vuelve a cancelar y a corregir el teléfono o la dirección de una compra de varios vendedores,
+  ahora por el plugin (ruta `/orders/{id}/apply-change`), sin que Dokan la vuelva a partir. Cancela cada
+  sub-pedido y después el principal. Cambiar productos de esas compras sigue en manos de la tienda.
+* El paso 2 usa el mismo orden seguro que la rotación: la clave anterior se borra solo cuando el Backend ya aceptó
+  la nueva. Y nunca corren dos cambios de clave a la vez.
 
 = 1.0.7 =
 * El link de compra puede sacar productos: si en la misma charla el cliente sacó algo del carrito y compró

@@ -79,12 +79,30 @@ wp chatbot clear-audit
 
 ---
 
+### `wp chatbot rotate-wc-keys`
+
+Rota la clave de WooCommerce del bot (desde la 1.0.8). Es lo mismo que el botón "Rotar claves de WooCommerce"
+del panel. Crea una clave nueva y la manda al Backend, que la verifica contra la tienda y empieza a usarla; recién
+ahí borra la anterior. Si el Backend la rechaza, borra la nueva y la anterior sigue funcionando. Sirve cuando
+alguien más pudo ver la clave (por ejemplo, después de un problema de seguridad en el sitio).
+
+```bash
+wp chatbot rotate-wc-keys
+```
+
+**Salida de ejemplo:**
+```
+Success: Claves de WooCommerce rotadas (2026-11-03 23:40:12). La anterior ya no existe.
+```
+
+---
+
 ## REST API
 
 Base URL: `https://tu-sitio.com/wp-json/chatbot/v1/`
 
 Todos los endpoints del wizard requieren autenticación de WordPress admin (nonce `wp_rest` en header `X-WP-Nonce`).  
-Las rutas que llama el Backend (`/webhook/backend`, `/customers/lookup-by-phone`, `/orders/lookup-by-phone`) usan `Authorization: Bearer <api_key_hash>`. Los pasos 1 y 2 no tienen ruta REST: corren solos al abrir wp-admin.
+Las rutas que llama el Backend (`/webhook/backend`, `/customers/lookup-by-phone`, `/orders/lookup-by-phone`, `/orders/{id}/apply-change`) usan `Authorization: Bearer <api_key_hash>`. Los pasos 1 y 2 no tienen ruta REST: corren solos al abrir wp-admin.
 
 ---
 
@@ -210,6 +228,32 @@ propias (desde la 1.0.5) ni elección de trato (desde la 1.0.6).
 
 ---
 
+### `POST /wc/rotate-keys`
+
+Rota la clave de WooCommerce del bot (desde la 1.0.8). La usa el botón "Rotar claves de WooCommerce" del panel;
+ver `wp chatbot rotate-wc-keys` para qué hace y en qué orden. Del lado del Backend es la misma ruta del paso 2
+(`POST /tenants/{id}/wc/validate`).
+
+**Headers:** `X-WP-Nonce: <nonce>` (administrador)
+
+**Response 200:**
+```json
+{
+  "success": true,
+  "rotated_at": "2026-11-03 23:40:12"
+}
+```
+
+**Response 422** (no se rotó; la clave actual sigue funcionando):
+```json
+{
+  "success": false,
+  "error": "No pudimos cambiar la clave en este momento. Tu clave actual sigue funcionando, así que el bot no se ve afectado. Intenta de nuevo en unos minutos."
+}
+```
+
+---
+
 ### `POST /webhook/backend`
 
 Webhook interno que recibe notificaciones de estado del Backend de Shopia.
@@ -222,7 +266,7 @@ Webhook interno que recibe notificaciones de estado del Backend de Shopia.
 |--------|--------|
 | `tenant.activated` | Marca status = `active`, current_step = 5 |
 | `tenant.suspended` | Marca status = `suspended` |
-| `wc.credentials_invalid` | Marca wc_verified = false |
+| `wc.credentials_invalid` | Marca wc_verified = false y agenda con wp-cron una clave nueva (reparación automática, desde la 1.0.8; ver la 7.3 de HOW_IT_WORKS.md) |
 | `wa.token_revoked` | Marca wa_verified = false |
 | `plan.limit_warning` | Log de advertencia |
 | `plan.limit_reached` | Marca status = `suspended` |

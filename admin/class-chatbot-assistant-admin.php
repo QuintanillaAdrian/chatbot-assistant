@@ -63,7 +63,8 @@ class Chatbot_Assistant_Admin {
 
 		// La parte técnica (estado crudo, bitácora, comandos de WP-CLI) es para quien da soporte, no
 		// para el dueño de la tienda: solo con CHATBOT_DEBUG en wp-config.php. Aun así, las
-		// credenciales (api_key_hash, consumerKey, state_token) salen como ***.
+		// credenciales (api_key_hash, state_token y, en una tienda que viene de 1.0.7 y todavía no migró,
+		// consumerKey) salen como ***.
 		$debug       = self::debug_enabled();
 		$store_debug = $debug ? Chatbot_Assistant_Backend_Client::mask_secrets( (array) $store ) : array();
 		$audit       = $debug ? Chatbot_Assistant_Backend_Client::mask_secrets( Chatbot_Assistant_Provision::get_audit_log() ) : array();

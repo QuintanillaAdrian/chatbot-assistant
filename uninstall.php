@@ -38,9 +38,13 @@ $chatbot_store = get_option( 'chatbot_provision', array() );
 if ( ! empty( $chatbot_store['tenant_id'] ) ) {
 	Chatbot_Assistant_Backend_Client::delete_tenant( $chatbot_store['tenant_id'] );
 }
-Chatbot_Assistant_Provision::delete_wc_key( $chatbot_store['consumerKey'] ?? '' );
+// La clave de WooCommerce del bot (por su id desde 1.0.8, o por la clave completa si vino de 1.0.7).
+Chatbot_Assistant_Provision::delete_stored_wc_key( (array) $chatbot_store );
 
-foreach ( array( 'chatbot_provision', 'chatbot_provision_audit', 'chatbot_api_key_plain', 'chatbot_tenant_id', 'chatbot_version' ) as $chatbot_option ) {
+// Reparación automática de la clave (M12, 1.0.8): el evento de wp-cron, si quedó agendado, y el candado.
+wp_clear_scheduled_hook( Chatbot_Assistant_Provision::REPAIR_WC_HOOK );
+
+foreach ( array( 'chatbot_provision', 'chatbot_provision_audit', 'chatbot_api_key_plain', 'chatbot_tenant_id', 'chatbot_version', Chatbot_Assistant_Provision::WC_KEY_LOCK_OPTION ) as $chatbot_option ) {
 	delete_option( $chatbot_option );
 }
 

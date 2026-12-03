@@ -25,6 +25,11 @@ class Chatbot_Assistant_Provision {
     const AUDIT_LIMIT = 10;
     const WC_RETRY_BASE_SECONDS = 30;
     const WC_RETRY_MAX_SECONDS = 300;
+    // Evento de wp-cron de la reparación automática de la clave de WooCommerce (M12, ver repair_wc_keys).
+    const REPAIR_WC_HOOK = 'chatbot_assistant_repair_wc';
+    // Candado de los cambios de clave de WooCommerce (ver take_wc_key_lock).
+    const WC_KEY_LOCK_OPTION  = 'chatbot_wc_key_lock';
+    const WC_KEY_LOCK_SECONDS = 120;
 
     /**
      * Registra las rutas REST del plugin (chatbot/v1): las del wizard (solo admin) y las que llama
@@ -82,6 +87,13 @@ class Chatbot_Assistant_Provision {
             'permission_callback' => array( __CLASS__, 'provision_permission_check' ),
         ) );
 
+        // Rotar las claves de WooCommerce (1.0.8): botón del panel, solo admin. Ver rotate_wc_keys.
+        register_rest_route( 'chatbot/v1', '/wc/rotate-keys', array(
+            'methods' => 'POST',
+            'callback' => array( __CLASS__, 'handle_rotate_wc_keys' ),
+            'permission_callback' => array( __CLASS__, 'provision_permission_check' ),
+        ) );
+
         // Lookup de cliente por teléfono — lo llama el Backend (nunca el MCP
         // directo, ver services/plugin.ts en chatbot-backend), mismo
         // mecanismo de auth que /webhook/backend.
@@ -104,6 +116,14 @@ class Chatbot_Assistant_Provision {
         register_rest_route( 'chatbot/v1', '/orders/lookup-by-phone', array(
             'methods' => 'GET',
             'callback' => array( __CLASS__, 'handle_lookup_orders_by_phone' ),
+            'permission_callback' => array( __CLASS__, 'backend_webhook_permission_check' ),
+        ) );
+
+        // Cambios del bot a una compra de varios vendedores (Dokan) hechos en PHP y no por la API REST (M10, 1.0.8).
+        // Lo llama el Backend, con el mismo permiso que las rutas de arriba. Ver handle_apply_order_change.
+        register_rest_route( 'chatbot/v1', '/orders/(?P<id>\d+)/apply-change', array(
+            'methods' => 'POST',
+            'callback' => array( __CLASS__, 'handle_apply_order_change' ),
             'permission_callback' => array( __CLASS__, 'backend_webhook_permission_check' ),
         ) );
     }
@@ -238,9 +258,16 @@ class Chatbot_Assistant_Provision {
                 break;
 
             case 'wc.credentials_invalid':
+                // M12 (1.0.8): WooCommerce le rechazó la clave al bot (alguien la borró o la revocó). Con
+                // wc_verified en false el paso 2 vuelve a correr; se agenda ya con wp-cron (repair_wc_keys) para
+                // no depender de que el dueño abra wp-admin. Se responde enseguida: el Backend espera esta
+                // respuesta con un tiempo máximo, y la reparación le hace a su vez un pedido al Backend.
                 $store['wc_verified'] = false;
                 update_option( self::OPTION_KEY, $store, false );
-                self::log_event( 'error', 'WooCommerce credentials invalid (webhook)' );
+                if ( ! wp_next_scheduled( self::REPAIR_WC_HOOK ) ) {
+                    wp_schedule_single_event( time(), self::REPAIR_WC_HOOK );
+                }
+                self::log_event( 'error', 'WooCommerce rechazó la clave del bot (aviso del Backend): se agenda la reparación' );
                 break;
 
             case 'wa.token_revoked':
@@ -293,6 +320,11 @@ class Chatbot_Assistant_Provision {
             $api_key = wp_generate_uuid4();
             update_option( 'chatbot_api_key_plain', $api_key, false );
         }
+
+        // Tiendas que vienen de 1.0.7 o anteriores: cambia la consumer key completa guardada por el id de
+        // su fila (ver migrate_stored_wc_key). Va antes del `return` de abajo, que corta en toda tienda ya
+        // conectada.
+        $store = self::migrate_stored_wc_key( $store );
 
         // Si ya está registrado y validado, no hacer nada — salvo que sea una
         // invocación forzada (wp chatbot provision-auto), que corre sin que
@@ -347,52 +379,91 @@ class Chatbot_Assistant_Provision {
                 }
             }
 
-            // Limpiar la clave del intento anterior (si quedó huérfana) antes de generar una nueva.
-            if ( ! empty( $store['consumerKey'] ) ) {
-                self::delete_wc_key( $store['consumerKey'] );
-            }
-
-            // Generar WC keys localmente
-            $wc_keys = self::generate_wc_keys();
-            if ( ! $wc_keys ) {
-                $store['wc_last_attempt']  = time();
-                $store['wc_attempt_count'] = $attempts + 1;
-                update_option( self::OPTION_KEY, $store, false );
-                self::log_event( 'error', 'Paso 2 fallido: no se generaron WC keys' );
+            // Un solo cambio de clave a la vez (ver take_wc_key_lock). Si otro pedido ya lo está haciendo, este no
+            // hace nada: el otro termina el paso 2.
+            if ( ! self::take_wc_key_lock() ) {
+                self::log_event( 'info', 'Paso 2: ya hay un cambio de clave en curso' );
                 return;
             }
+            try {
+                // Releer dentro del candado: el que lo tenía antes pudo haber terminado el paso 2 mientras tanto,
+                // y escribir el `$store` leído al principio de este pedido pisaría lo que guardó.
+                $store = self::fresh_store();
+                if ( ! empty( $store['wc_verified'] ) ) {
+                    return;
+                }
 
-            // Enviar al Backend para validar
-            $result = Chatbot_Assistant_Backend_Client::validate_wc(
-                $store['tenant_id'],
-                $wc_keys['key'],
-                $wc_keys['secret'],
-                Chatbot_Assistant_Backend_Client::get_store_url() . '/wp-json/wc/v3'
-            );
+                // Crear la clave, que el Backend la valide y recién ahí borrar la anterior (ver replace_wc_key). El
+                // paso 2 corre también para REPARAR una tienda ya conectada cuando el Backend avisa que WooCommerce
+                // rechazó su clave (M12, wc.credentials_invalid): si el rechazo vino de un sitio mal configurado y
+                // no de una clave borrada, la anterior sigue siendo buena y no se puede tirar antes de tener otra.
+                $replaced                 = self::replace_wc_key( $store );
+                $store                    = $replaced['store'];
+                $store['wc_last_attempt'] = time();
 
-            $store['wc_last_attempt'] = time();
+                if ( ! $replaced['ok'] ) {
+                    $store['wc_attempt_count'] = $attempts + 1;
+                    update_option( self::OPTION_KEY, $store, false );
+                    self::log_event( 'error', 'Paso 2 fallido: ' . $replaced['error'], array( 'code' => $replaced['code'] ) );
+                    return;
+                }
 
-            if ( ! $result['success'] ) {
-                // Guardamos la consumer key para poder limpiarla en el siguiente intento.
-                $store['consumerKey']     = $wc_keys['key'];
-                $store['wc_attempt_count'] = $attempts + 1;
+                $store['wc_verified']      = true;
+                $store['current_step']     = self::advanced_step( $store, 2 );
+                $store['wc_attempt_count'] = 0;
                 update_option( self::OPTION_KEY, $store, false );
-                self::log_event( 'error', 'Paso 2 fallido: ' . $result['error'], array( 'code' => $result['code'] ) );
-                return;
+                // No borramos chatbot_api_key_plain: el Backend espera el Bearer en texto
+                // plano en TODOS los requests posteriores (Pasos 3-5, reconexiones, status).
+                self::log_event( 'success', 'Paso 2 completado: WooCommerce validado', array( 'mcp_registered' => $replaced['result']['mcp_registered'] ?? null ) );
+            } finally {
+                self::release_wc_key_lock();
             }
-
-            // Solo la consumer key (para poder borrar la clave al reintentar o al desinstalar). El
-            // secreto no se copia: WooCommerce ya lo guarda en su tabla y el Backend, cifrado. Hasta
-            // el 2026-10-08 se guardaba además una copia cifrada que nada leía nunca.
-            $store['consumerKey']      = $wc_keys['key'];
-            $store['wc_verified']      = true;
-            $store['current_step']     = self::advanced_step( $store, 2 );
-            $store['wc_attempt_count'] = 0;
-            update_option( self::OPTION_KEY, $store, false );
-            // No borramos chatbot_api_key_plain: el Backend espera el Bearer en texto
-            // plano en TODOS los requests posteriores (Pasos 3-5, reconexiones, status).
-            self::log_event( 'success', 'Paso 2 completado: WooCommerce validado', array( 'mcp_registered' => $result['mcp_registered'] ) );
         }
+    }
+
+    /**
+     * Candado para cambiar la clave de WooCommerce del bot (M12, 2026-11-08): el paso 2 (también como reparación
+     * automática, por wp-cron) y la rotación. Sin él, dos cambios a la vez crean cada uno su clave, el Backend se
+     * queda con la que validó último y la otra queda viva en WooCommerce sin que nadie la use ni la tenga anotada:
+     * una credencial de más. Pasó en la prueba en vivo de M12 (claves #217 y #218).
+     *
+     * Es una fila de `wp_options` creada con INSERT IGNORE, que es atómico porque `option_name` es único: si dos
+     * pedidos lo intentan a la vez, solo uno la crea. `add_option` no sirve para esto: chequea antes de insertar y
+     * después usa ON DUPLICATE KEY UPDATE, así que los dos "ganan". Un candado de más de 2 minutos es de un pedido
+     * que murió a mitad de camino (el cambio tarda segundos) y se libera.
+     */
+    private static function take_wc_key_lock() {
+        global $wpdb;
+        $tomar = function () use ( $wpdb ) {
+            return 1 === (int) $wpdb->query( $wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'off')",
+                self::WC_KEY_LOCK_OPTION,
+                (string) time()
+            ) );
+        };
+        if ( $tomar() ) {
+            return true;
+        }
+        $desde = (int) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::WC_KEY_LOCK_OPTION ) );
+        if ( $desde && time() - $desde < self::WC_KEY_LOCK_SECONDS ) {
+            return false;
+        }
+        self::release_wc_key_lock();
+        return $tomar();
+    }
+
+    private static function release_wc_key_lock() {
+        global $wpdb;
+        $wpdb->delete( $wpdb->options, array( 'option_name' => self::WC_KEY_LOCK_OPTION ), array( '%s' ) );
+    }
+
+    /**
+     * La opción del plugin leída de la base, no de la caché del pedido: WordPress guarda en memoria lo que ya leyó,
+     * y otro pedido pudo haberla cambiado mientras este esperaba el candado.
+     */
+    private static function fresh_store() {
+        wp_cache_delete( self::OPTION_KEY, 'options' );
+        return get_option( self::OPTION_KEY, array() );
     }
 
 
@@ -866,6 +937,89 @@ class Chatbot_Assistant_Provision {
     }
 
     /**
+     * POST /chatbot/v1/orders/{id}/apply-change (M10, 1.0.8). Aplica en PHP un cambio que el bot le hace a una compra
+     * de varios vendedores (Dokan), en vez de por la API REST de WooCommerce.
+     *
+     * Por qué: Dokan vuelve a dividir el pedido padre cada vez que se actualiza por la REST (engancha
+     * `woocommerce_rest_insert_shop_order_object`). Borra los sub-pedidos, crea otros con número nuevo, manda otra vez
+     * el correo de "pedido nuevo" a cada vendedor y deja filas huérfanas en `dokan_orders` y `dokan_vendor_balance`.
+     * Hecho con las funciones de WooCommerce en PHP, como desde wp-admin, no pasa (medido en la tienda de Docker,
+     * 2026-11-08).
+     *
+     * Acciones (body JSON `action`):
+     * - `check`: no cambia nada; responde 200 si el pedido existe. El Backend lo usa para saber si esta tienda ya
+     *   tiene esta ruta (una versión anterior responde 404 rest_no_route) antes de ofrecerle el cambio al cliente.
+     * - `cancel`: cancela cada sub-pedido y después el padre. Dokan no pasa "en espera" → "cancelado" del padre a los
+     *   sub-pedidos (su lista de transiciones permitidas no la incluye), así que cancelar solo el padre dejaría vivos
+     *   los pedidos que ven los vendedores. Solo pedidos que todavía se pueden editar (pendiente / en espera), igual
+     *   que cancelarPedido en el Backend.
+     * - `contact`: `billing` y/o `shipping` con los campos nuevos (teléfono, dirección). Se aplican al padre y a cada
+     *   sub-pedido, porque cada vendedor despacha con los datos de SU sub-pedido.
+     *
+     * El Backend ya comprobó que el pedido es del cliente del chat (fetchCustomerOrder) antes de llamar acá.
+     * Cambiar productos no pasa por acá: los sub-pedidos tendrían que rehacerse con su envío y comisión por vendedor,
+     * que es justo lo que Dokan hace mal; esas compras se le piden a la tienda.
+     */
+    public static function handle_apply_order_change( $request ) {
+        $order = wc_get_order( (int) $request['id'] );
+        if ( ! $order || $order->get_parent_id() ) {
+            return new WP_REST_Response( array( 'ok' => false, 'error' => 'order_not_found' ), 404 );
+        }
+        $params = (array) $request->get_json_params();
+        $action = sanitize_key( $params['action'] ?? '' );
+        $hijos  = wc_get_orders( array( 'parent' => $order->get_id(), 'type' => 'shop_order', 'limit' => -1 ) );
+
+        if ( 'check' === $action ) {
+            return new WP_REST_Response( array( 'ok' => true, 'sub_orders' => count( $hijos ) ), 200 );
+        }
+
+        if ( 'cancel' === $action ) {
+            if ( ! $order->is_editable() ) {
+                return new WP_REST_Response( array( 'ok' => false, 'error' => 'not_editable', 'status' => $order->get_status() ), 409 );
+            }
+            $nota = 'Cancelado por el cliente desde el chat del bot.';
+            foreach ( $hijos as $hijo ) {
+                if ( 'cancelled' !== $hijo->get_status() ) {
+                    $hijo->update_status( 'cancelled', $nota );
+                }
+            }
+            $order->update_status( 'cancelled', $nota );
+            self::log_event( 'info', 'Pedido cancelado por el bot (varios vendedores)', array( 'order_id' => $order->get_id(), 'sub_orders' => count( $hijos ) ) );
+            return new WP_REST_Response( array( 'ok' => true ), 200 );
+        }
+
+        if ( 'contact' === $action ) {
+            // Solo los campos de contacto que el bot corrige; cualquier otro se ignora.
+            $permitidos = array(
+                'billing'  => array( 'phone' ),
+                'shipping' => array( 'first_name', 'last_name', 'company', 'address_1', 'address_2', 'city', 'state', 'postcode', 'country', 'phone' ),
+            );
+            $cambios = array();
+            foreach ( $permitidos as $tipo => $campos ) {
+                foreach ( $campos as $campo ) {
+                    if ( isset( $params[ $tipo ][ $campo ] ) && is_scalar( $params[ $tipo ][ $campo ] ) ) {
+                        $cambios[ "set_{$tipo}_{$campo}" ] = sanitize_text_field( (string) $params[ $tipo ][ $campo ] );
+                    }
+                }
+            }
+            if ( empty( $cambios ) ) {
+                return new WP_REST_Response( array( 'ok' => false, 'error' => 'nothing_to_update' ), 400 );
+            }
+            foreach ( array_merge( array( $order ), $hijos ) as $pedido ) {
+                foreach ( $cambios as $setter => $valor ) {
+                    $pedido->$setter( $valor );
+                }
+                $pedido->save();
+            }
+            $order->add_order_note( 'Datos de contacto corregidos por el cliente desde el chat del bot.' );
+            self::log_event( 'info', 'Datos de contacto de un pedido corregidos por el bot (varios vendedores)', array( 'order_id' => $order->get_id(), 'sub_orders' => count( $hijos ) ) );
+            return new WP_REST_Response( array( 'ok' => true ), 200 );
+        }
+
+        return new WP_REST_Response( array( 'ok' => false, 'error' => 'unknown_action' ), 400 );
+    }
+
+    /**
      * Crea un par de credenciales WooCommerce directamente en la tabla `woocommerce_api_keys`
      * (no dependemos del controlador REST de WooCommerce).
      */
@@ -922,9 +1076,11 @@ class Chatbot_Assistant_Provision {
 
             self::log_event( 'success', 'Direct keys inserted', array() );
 
+            // `key_id` es el id de la fila: es lo único que el plugin guarda de la clave (ver delete_stored_wc_key).
             return array(
                 'key'    => $consumer_key,
                 'secret' => $consumer_secret,
+                'key_id' => (int) $wpdb->insert_id,
             );
         } catch ( Exception $e ) {
             self::log_event( 'error', 'Direct key generation exception', array() );
@@ -952,22 +1108,152 @@ class Chatbot_Assistant_Provision {
     }
 
     /**
-     * Elimina de `woocommerce_api_keys` la fila correspondiente a una consumer key.
-     * Se usa para limpiar claves huérfanas de intentos de provisioning fallidos
-     * antes de generar un par nuevo, y al desinstalar el plugin (uninstall.php).
+     * Borra de `woocommerce_api_keys` la clave que el plugin tiene anotada y devuelve `$store` sin esa anotación
+     * (no guarda la opción: lo hace quien llama). Se usa al reintentar el paso 2, al rotar y al desinstalar.
+     *
+     * La clave se anota por el id de su fila (`wc_key_id`, desde 1.0.8). Las tiendas que vienen de 1.0.7 o
+     * anteriores pueden tener todavía la consumer key completa (`consumerKey`) si no abrieron el panel desde que
+     * actualizaron (ver migrate_stored_wc_key); en ese caso se borra por la clave, como antes.
      */
-    public static function delete_wc_key( $consumer_key ) {
+    public static function delete_stored_wc_key( $store ) {
         global $wpdb;
 
-        if ( empty( $consumer_key ) ) {
-            return;
+        if ( ! empty( $store['wc_key_id'] ) ) {
+            self::delete_wc_key_by_id( $store['wc_key_id'] );
+        } elseif ( ! empty( $store['consumerKey'] ) ) {
+            $wpdb->delete(
+                $wpdb->prefix . 'woocommerce_api_keys',
+                array( 'consumer_key' => self::wc_db_consumer_key( $store['consumerKey'] ) ),
+                array( '%s' )
+            );
+        }
+        unset( $store['wc_key_id'], $store['consumerKey'] );
+        return $store;
+    }
+
+    /**
+     * Borra una fila de `woocommerce_api_keys` por su id.
+     */
+    private static function delete_wc_key_by_id( $key_id ) {
+        global $wpdb;
+        $wpdb->delete( $wpdb->prefix . 'woocommerce_api_keys', array( 'key_id' => (int) $key_id ), array( '%d' ) );
+    }
+
+    /**
+     * Migración de 1.0.8: hasta 1.0.7 el plugin guardaba en sus opciones la consumer key COMPLETA, solo para
+     * poder borrar la clave después. Alcanza con el id de su fila, que no sirve para entrar a la API. Busca esa
+     * fila por la clave (WooCommerce la guarda hasheada) y cambia una cosa por la otra. Si la fila ya no existe
+     * (alguien borró la clave a mano), solo se quita la clave guardada. Devuelve `$store` actualizado.
+     */
+    public static function migrate_stored_wc_key( $store ) {
+        global $wpdb;
+
+        if ( empty( $store['consumerKey'] ) ) {
+            return $store;
+        }
+        $key_id = $wpdb->get_var( $wpdb->prepare(
+            "SELECT key_id FROM {$wpdb->prefix}woocommerce_api_keys WHERE consumer_key = %s",
+            self::wc_db_consumer_key( $store['consumerKey'] )
+        ) );
+        unset( $store['consumerKey'] );
+        if ( $key_id ) {
+            $store['wc_key_id'] = (int) $key_id;
+        }
+        update_option( self::OPTION_KEY, $store, false );
+        self::log_event( 'info', 'Clave de WooCommerce anotada por su id (migración 1.0.8)', array( 'encontrada' => (bool) $key_id ) );
+        return $store;
+    }
+
+    /**
+     * Cambia la clave de WooCommerce del bot por una nueva, sin dejarlo nunca sin una que sirva. Es el corazón
+     * común del paso 2 (onboarding y reparación, M12) y de la rotación (1.0.8).
+     *
+     * Orden: se crea la clave nueva y se la manda al Backend (`/wc/validate`, que la verifica contra la tienda y
+     * reemplaza la guardada); recién cuando el Backend la aceptó se borra la anterior. Si algo falla, se borra la
+     * NUEVA (que nadie usa) y la anterior queda como estaba. Hasta 1.0.7 el paso 2 hacía lo contrario (borrar y
+     * después crear), que solo era seguro mientras la tienda no tuviera una clave en uso.
+     *
+     * No guarda la opción: devuelve `$store` actualizado (con el id de la clave nueva, si salió bien) y quien
+     * llama decide qué más anotar.
+     *
+     * @return array { ok: bool, store: array, error?: string, code?: mixed, result?: array }
+     */
+    private static function replace_wc_key( $store ) {
+        $wc_keys = self::generate_wc_keys();
+        if ( ! $wc_keys ) {
+            return array( 'ok' => false, 'store' => $store, 'error' => 'no se pudo crear la clave nueva', 'code' => null );
         }
 
-        $wpdb->delete(
-            $wpdb->prefix . 'woocommerce_api_keys',
-            array( 'consumer_key' => self::wc_db_consumer_key( $consumer_key ) ),
-            array( '%s' )
+        $result = Chatbot_Assistant_Backend_Client::validate_wc(
+            $store['tenant_id'],
+            $wc_keys['key'],
+            $wc_keys['secret'],
+            Chatbot_Assistant_Backend_Client::get_store_url() . '/wp-json/wc/v3'
         );
+        if ( ! $result['success'] ) {
+            self::delete_wc_key_by_id( $wc_keys['key_id'] );
+            return array( 'ok' => false, 'store' => $store, 'error' => $result['error'], 'code' => $result['code'] );
+        }
+
+        // El Backend ya usa la clave nueva: ahora sí se borra la anterior.
+        $store              = self::delete_stored_wc_key( $store );
+        $store['wc_key_id'] = $wc_keys['key_id'];
+        return array( 'ok' => true, 'store' => $store, 'result' => $result );
+    }
+
+    /**
+     * Rota las claves de WooCommerce del bot (1.0.8, botón del panel y `wp chatbot rotate-wc-keys`). La tienda ya
+     * tiene una clave en uso; el cambio lo hace replace_wc_key, que no la borra hasta que el Backend aceptó la nueva.
+     *
+     * @return array { success: bool, error?: string, rotated_at?: string }
+     */
+    public static function rotate_wc_keys() {
+        // Un solo cambio de clave a la vez (ver take_wc_key_lock): un segundo clic, o la reparación automática
+        // corriendo justo ahora.
+        if ( ! self::take_wc_key_lock() ) {
+            // Textos para el dueño de la tienda (regla 24 del Backend): amables y sin jerga. El detalle técnico va a
+            // la bitácora (log_event), no al mensaje.
+            return array( 'success' => false, 'error' => 'Ya estamos cambiando la clave en este momento. Espera un minuto y recarga la página para ver cómo quedó.' );
+        }
+        try {
+            $store = self::fresh_store();
+            if ( empty( $store['tenant_id'] ) || empty( $store['wc_verified'] ) ) {
+                return array( 'success' => false, 'error' => 'Tu tienda todavía se está conectando con el bot. Podrás cambiar la clave cuando el paso 2 aparezca como verificado.' );
+            }
+
+            $replaced = self::replace_wc_key( $store );
+            if ( ! $replaced['ok'] ) {
+                self::log_event( 'error', 'Rotación fallida: ' . $replaced['error'], array( 'code' => $replaced['code'] ) );
+                return array( 'success' => false, 'error' => 'No pudimos cambiar la clave en este momento. Tu clave actual sigue funcionando, así que el bot no se ve afectado. Intenta de nuevo en unos minutos.' );
+            }
+
+            $store                  = $replaced['store'];
+            $store['wc_rotated_at'] = current_time( 'mysql' );
+            update_option( self::OPTION_KEY, $store, false );
+            self::log_event( 'success', 'Claves de WooCommerce rotadas' );
+            return array( 'success' => true, 'rotated_at' => $store['wc_rotated_at'] );
+        } finally {
+            self::release_wc_key_lock();
+        }
+    }
+
+    /**
+     * Reparación automática (M12, 1.0.8): la agenda el aviso `wc.credentials_invalid` del Backend (WooCommerce le
+     * rechazó la clave al bot) y corre con wp-cron, o sea con la próxima visita al sitio, sin esperar a que el
+     * dueño abra wp-admin. Es el paso 2 forzado: con `wc_verified` en false, crea una clave nueva por
+     * replace_wc_key, con su espera entre intentos si vuelve a fallar.
+     */
+    public static function repair_wc_keys() {
+        self::log_event( 'info', 'Reparación de la clave de WooCommerce (aviso del Backend)' );
+        self::maybe_run_pending_provision( true );
+    }
+
+    /**
+     * POST /chatbot/v1/wc/rotate-keys (botón del panel). Ver rotate_wc_keys.
+     */
+    public static function handle_rotate_wc_keys( $request ) {
+        $result = self::rotate_wc_keys();
+        return new WP_REST_Response( $result, $result['success'] ? 200 : 422 );
     }
 
     /**

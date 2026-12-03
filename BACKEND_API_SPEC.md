@@ -161,13 +161,21 @@ $wpdb->insert($wpdb->prefix . 'woocommerce_api_keys', [
 | Código | Error | Causa |
 |--------|-------|-------|
 | `400` | `MISSING_FIELDS` | Faltan consumer_key, consumer_secret o wc_api_url |
-| `400` | `WC_URL_NOT_STORE` | El dominio (y puerto) de wc_api_url no es el del site_url registrado; no se hace ningún pedido. Vale igual para `/wc/reconnect` |
+| `400` | `WC_URL_NOT_STORE` | El dominio (y puerto) de wc_api_url no es el del site_url registrado; no se hace ningún pedido |
 | `401` | `INVALID_API_KEY` | Bearer token inválido o no coincide con el tenant |
 | `422` | `WC_AUTH_FAILED` | WooCommerce rechazó las credenciales (401/403 de WC) |
 | `422` | `WC_CONNECTION_FAILED` | No se pudo conectar a la tienda (timeout, URL incorrecta) |
 | `404` | `TENANT_NOT_FOUND` | El tenant_id no existe en PostgreSQL |
 | `500` | `MCP_REGISTRATION_FAILED` | El backend no pudo registrar el tenant en el MCP |
 | `500` | `DATABASE_ERROR` | Error al guardar credenciales cifradas |
+
+**Rotación de claves (1.0.8).** La misma ruta sirve para cambiar las claves de una tienda ya conectada (botón
+"Rotar claves de WooCommerce" del panel, o `wp chatbot rotate-wc-keys`): el guardado es un upsert, así que las
+claves nuevas reemplazan a las anteriores y `verified_at` conserva la fecha de la primera verificación. El plugin
+crea la clave nueva, la manda acá y recién con la respuesta 200 borra la vieja en `woocommerce_api_keys`; si la
+respuesta es un error, borra la nueva y la vieja sigue funcionando. Hasta esa versión el Backend tenía además
+`POST /wc/reconnect`, una copia de esta ruta que nadie llamaba: se quitó, igual que `/wa/reconnect` de este
+documento, que el Backend nunca tuvo.
 
 ---
 
@@ -407,52 +415,7 @@ Activa el tenant. El backend verifica internamente que `wc_verified = true AND w
 
 ---
 
-### 9. POST /tenants/{tenant_id}/wc/reconnect
-**Reconecta WooCommerce cuando las credenciales cambiaron**
-
-El plugin crea nuevas CK/CS programáticamente (mismo proceso que el Paso 2), las captura y las envía. El backend actualiza las credenciales cifradas en PostgreSQL y el registro en el MCP.
-
-**Request:**
-```json
-{
-  "consumer_key": "ck_nuevas...",
-  "consumer_secret": "cs_nuevas...",
-  "wc_api_url": "https://mitienda.com/wp-json/wc/v3"
-}
-```
-
-**Response 200 OK:**
-```json
-{
-  "success": true,
-  "wc_verified": true,
-  "mcp_updated": true,
-  "message": "WooCommerce reconectado correctamente",
-  "verified_at": "2026-06-26T11:00:00Z"
-}
-```
-
----
-
-### 10. POST /tenants/{tenant_id}/wa/reconnect
-**Reconecta WhatsApp si el token fue revocado**
-
-**Request:** Body vacío `{}`
-
-**Response 200 OK:**
-```json
-{
-  "success": true,
-  "signup_url": "https://www.facebook.com/dialog/oauth?...",
-  "state_token": "nuevo-uuid",
-  "expires_in": 600,
-  "message": "Inicia el flujo de reconexión de WhatsApp"
-}
-```
-
----
-
-### 11. DELETE /tenants/{tenant_id}
+### 9. DELETE /tenants/{tenant_id}
 **Da de baja la tienda — la llama `uninstall.php` al borrar el plugin (desde la 1.0.4)**
 
 Suelta los canales (borra el WhatsApp de la tienda, así el número se puede conectar en otra, y le
@@ -479,7 +442,8 @@ en el log de PHP; la tienda huérfana la da de baja soporte (`scripts/deleteTena
 }
 ```
 > `telegram`: `"soltado"`, `"fallo"` (Telegram no respondió o el token ya no vale; el bot se borra
-> igual) o `"sin-bot"`.
+> igual), `"de-otra-tienda"` (el mismo bot ya está conectado a otra tienda: no se le quita el webhook, solo
+> se borra el registro de esta) o `"sin-bot"`.
 
 **Errores:**
 | Código | Error | Causa |
@@ -564,10 +528,36 @@ El backend notifica al plugin de cambios de estado vía webhook. El plugin expon
 | `tenant.activated` | El bot quedó activo |
 | `tenant.suspended` | El bot fue pausado |
 | `tenant.error` | Error de credenciales o conexión |
-| `wc.credentials_invalid` | Las CK/CS de WooCommerce dejaron de funcionar |
+| `wc.credentials_invalid` | WooCommerce le rechazó la clave al bot (401). Lo manda el Backend una sola vez por rechazo, al pasar la tienda a wc_verified=false (desde el 2026-11-08); el plugin 1.0.8 agenda una clave nueva |
 | `wa.token_revoked` | El token de WhatsApp fue revocado desde Meta |
 | `plan.limit_warning` | El tenant llegó al 80% del límite de su plan |
 | `plan.limit_reached` | El tenant llegó al 100% del límite |
+
+---
+
+## Cambios del backend a una compra de varios vendedores (plugin 1.0.8)
+
+### POST {site_url}/wp-json/chatbot/v1/orders/{id}/apply-change
+
+Lo llama el backend (`Authorization: Bearer <secreto de links>`, como `orders/lookup-by-phone`) para cancelar o
+corregir el contacto de una compra de Dokan repartida en sub-pedidos. Por la API REST de WooCommerce, Dokan
+volvería a partir el pedido y dejaría filas huérfanas; el plugin lo hace en PHP, como wp-admin. `{id}` es el pedido
+principal (un sub-pedido responde 404).
+
+| `action` | Qué hace |
+|---|---|
+| `check` | No cambia nada. Responde 200 si el pedido existe; el backend lo usa para saber si la tienda tiene esta ruta (una versión anterior responde 404 `rest_no_route` y el backend bloquea el cambio, como antes) |
+| `cancel` | Cancela cada sub-pedido y después el principal (Dokan no pasa "en espera" → "cancelado" a los sub-pedidos). Solo pedidos pendientes o en espera; si no, 409 `not_editable` |
+| `contact` | Aplica `billing.phone` y los campos de `shipping` (nombre, dirección, ciudad, provincia, código postal, país, teléfono) al principal y a cada sub-pedido. Sin ningún campo válido, 400 |
+
+**Request** (`contact`):
+```json
+{ "action": "contact", "billing": { "phone": "88887777" }, "shipping": { "phone": "88887777" } }
+```
+
+**Response 200:** `{ "ok": true }` (`check` agrega `sub_orders`, la cantidad de sub-pedidos).
+
+Cambiar los productos de estas compras no pasa por acá: el backend lo bloquea y el cliente se lo pide a la tienda.
 
 ---
 
